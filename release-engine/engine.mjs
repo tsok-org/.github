@@ -20,6 +20,12 @@
 // `cut` writes the versions, changelogs and release notes into ONE commit on
 // top of HEAD (detached; the branch is not moved) and creates the tags on it.
 // Pushing is the caller's job (the release-cut action pushes tags atomically).
+// `afterVersion` in projects.json: commands run after the versions are written
+// and before the commit (also with --no-commit), for files generated from the
+// manifests, e.g. [{"run": "CARGO_BAZEL_REPIN=1 bazel mod deps
+// --lockfile_mode=update", "files": ["Cargo.bazel.lock.json",
+// "MODULE.bazel.lock"]}]: the crate_universe digest covers Cargo.toml, so a
+// version change without a repin fails every Bazel build of the tag.
 //
 // No dependencies beyond Node >= 20.
 
@@ -171,6 +177,11 @@ function loadProjects(root) {
   }
   for (const p of cfg.projects) {
     for (const d of p.dependsOn ?? []) if (!ids.has(d)) throw new Error(`${p.id}: unknown dependsOn ${d}`);
+  }
+  for (const a of cfg.afterVersion ?? []) {
+    if (typeof a.run !== "string" || !Array.isArray(a.files) || a.files.length === 0) {
+      throw new Error(`${file}: every afterVersion entry needs run (string) and files (non-empty list)`);
+    }
   }
   if (cfg.projects.length > 1 && !tagFormat.includes("{project}")) {
     throw new Error(`${file}: tagFormat must contain {project} when there is more than one project`);
@@ -465,6 +476,15 @@ function main(argv) {
     }
   }
   changed.push(...updateCargoLock(root, crates));
+  for (const a of cfg.afterVersion ?? []) {
+    // stdout goes to stderr: this command's stdout is the JSON result.
+    execFileSync("bash", ["-euo", "pipefail", "-c", a.run], { cwd: root, stdio: ["ignore", 2, 2] });
+    for (const f of a.files) {
+      const abs = path.join(root, f);
+      if (!fs.existsSync(abs)) throw new Error(`afterVersion: ${f} does not exist after: ${a.run}`);
+      changed.push(abs);
+    }
+  }
   if (argv.includes("--no-commit")) {
     console.log(JSON.stringify({ ...summary, changed }, null, 2));
     return;

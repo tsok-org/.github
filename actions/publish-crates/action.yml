@@ -66,7 +66,9 @@ runs:
             echo "skip ${c}@${v}: already on crates.io"; skipped=$((skipped + 1)); continue
           fi
           if [ "$DRY_RUN" = "true" ]; then
-            cargo publish --locked --dry-run -p "$c"; continue
+            # A dry run packs the version change of release-cut dry-run, which is
+            # not committed.
+            cargo publish --locked --dry-run --allow-dirty -p "$c"; continue
           fi
           cargo publish --locked -p "$c"
           echo "published ${c}@${v}"; published=$((published + 1))
