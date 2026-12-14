@@ -1,0 +1,88 @@
+# Publish npm packages with OIDC trusted publishing and provenance. No token.
+#
+# Call it in a job of the repo's OWN release.yml (npm binds trust to the
+# caller's workflow file), with `environment: release` and
+# `permissions: { contents: read, id-token: write }`, on a GitHub-hosted runner.
+#
+# `path` holds the packages to publish: package directories (Bazel
+# npm_package outputs) and/or `npm pack` tarballs. Order: packages that other
+# packages list in optionalDependencies (platform packages) go first, so the
+# main package never points at a version that does not exist yet.
+# Idempotent: a name@version that is already on the registry is skipped, so a
+# re-run after a partial failure is safe. Never publishes different bytes
+# under an existing version.
+
+name: Publish npm
+description: npm publish with OIDC trusted publishing and provenance (no token).
+
+inputs:
+  path:
+    description: Directory with package directories and/or .tgz files.
+    required: true
+  dist-tag:
+    description: npm dist-tag (latest for stable; next for rc; canary for canary).
+    required: false
+    default: latest
+  dry-run:
+    description: '"true" packs and lists only.'
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        # npm >= 11.5.1 and Node >= 22.14 are needed for trusted publishing.
+        node-version: 24.24.0
+        registry-url: https://registry.npmjs.org
+        package-manager-cache: false
+
+    - name: Publish
+      shell: bash
+      env:
+        DIR: ${{ inputs.path }}
+        DIST_TAG: ${{ inputs.dist-tag }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        [ -d "$DIR" ] || { echo "::error::no directory $DIR"; exit 1; }
+        npm --version
+        work="$(mktemp -d)"
+        # Normalise everything to tarballs, so name/version/deps come from the
+        # exact bytes that get published.
+        shopt -s nullglob
+        for d in "$DIR"/*/; do
+          [ -f "$d/package.json" ] || continue
+          (cd "$d" && npm pack --pack-destination "$work" >/dev/null)
+        done
+        for t in "$DIR"/*.tgz; do cp "$t" "$work/"; done
+        tarballs=("$work"/*.tgz)
+        [ "${#tarballs[@]}" -gt 0 ] || { echo "::error::no packages in $DIR"; exit 1; }
+
+        # name<TAB>version<TAB>has-optional-deps<TAB>tarball
+        list="$work/list.tsv"
+        : > "$list"
+        for t in "${tarballs[@]}"; do
+          tar -xzOf "$t" package/package.json \
+            | jq -r --arg t "$t" '[.name, .version, ((.optionalDependencies // {}) | length > 0 | tostring), $t] | @tsv' >> "$list"
+          grep -q '"workspace:' <(tar -xzOf "$t" package/package.json) && {
+            echo "::error::$t has a workspace: dependency; a published manifest must use real versions"; exit 1; }
+        done
+        # Platform packages (no optional deps) first, then the packages that point at them.
+        sort -t$'\t' -k3,3 -k1,1 "$list" > "$list.sorted"
+
+        published=0; skipped=0
+        while IFS=$'\t' read -r name version _ tarball; do
+          if npm view "${name}@${version}" version >/dev/null 2>&1; then
+            echo "skip ${name}@${version}: already on the registry"
+            skipped=$((skipped + 1)); continue
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry-run: would publish ${name}@${version} (tag ${DIST_TAG})"; continue
+          fi
+          npm publish "$tarball" --access public --provenance --tag "$DIST_TAG"
+          echo "published ${name}@${version} (tag ${DIST_TAG})"
+          published=$((published + 1))
+        done < "$list.sorted"
+        echo "npm: ${published} published, ${skipped} already present" | tee -a "$GITHUB_STEP_SUMMARY"

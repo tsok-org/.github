@@ -1,0 +1,109 @@
+# Cut a release with the tsok release engine: one commit on top of HEAD with
+# the new versions, lockfile entries and changelogs, an annotated tag per
+# project on it, and an atomic push of the tags (the branch does not move).
+#
+# Check out with the release App token and `fetch-depth: 0`, for example:
+#   - id: app
+#     uses: tsok-org/.github/actions/app-token@<sha> # v6.x.y
+#     with: { app-id: ..., private-key: ... }
+#   - uses: actions/checkout@<sha> # v7.x.y
+#     with: { token: "${{ steps.app.outputs.token }}", fetch-depth: 0 }
+#   - uses: tsok-org/.github/actions/release-cut@<sha> # v6.x.y
+#     with: { app-slug: "${{ steps.app.outputs.app-slug }}", token: "${{ steps.app.outputs.token }}" }
+#
+# The tag ruleset lets only the release App create release tags.
+# Uploads the release notes as the artifact `release-notes` (<id>.md each).
+
+name: Release cut
+description: Write versions into one tagged commit and push the tags atomically.
+
+inputs:
+  channel:
+    description: stable, rc or canary.
+    required: false
+    default: stable
+  only:
+    description: Comma-separated project ids. Empty = all that release.
+    required: false
+    default: ""
+  force:
+    description: Comma-separated project ids to release even without commits.
+    required: false
+    default: ""
+  app-slug:
+    description: The release App slug (from app-token), for the commit author.
+    required: true
+  token:
+    description: The release App token (from app-token).
+    required: true
+
+outputs:
+  released:
+    description: '"true" when tags were pushed.'
+    value: ${{ steps.cut.outputs.released }}
+  ref:
+    description: SHA of the release commit.
+    value: ${{ steps.cut.outputs.ref }}
+  tags:
+    description: Space-separated tags that were pushed.
+    value: ${{ steps.cut.outputs.tags }}
+  projects:
+    description: JSON array of the released projects (as release-plan).
+    value: ${{ steps.cut.outputs.projects }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24.24.0
+        package-manager-cache: false
+
+    - id: cut
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        ONLY: ${{ inputs.only }}
+        FORCE: ${{ inputs.force }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        GH_TOKEN: ${{ inputs.token }}
+        ENGINE: ${{ github.action_path }}/../../release-engine/engine.mjs
+      run: |
+        set -euo pipefail
+        [ "$(git rev-parse --is-shallow-repository)" = false ] \
+          || { echo "::error::shallow clone; check out with fetch-depth: 0"; exit 1; }
+        [ -z "$(git status --porcelain)" ] || { echo "::error::the working tree is not clean"; exit 1; }
+        bot="${APP_SLUG}[bot]"
+        id="$(gh api "users/${bot}" --jq .id)"
+        git config user.name "$bot"
+        git config user.email "${id}+${bot}@users.noreply.github.com"
+
+        notes="$RUNNER_TEMP/release-notes"
+        args=(cut --channel "$CHANNEL" --notes-dir "$notes")
+        [ -n "$ONLY" ] && args+=(--only "$ONLY")
+        [ -n "$FORCE" ] && args+=(--force "$FORCE")
+        out="$(node "$ENGINE" "${args[@]}")"
+        released="$(jq -r .released <<<"$out")"
+        if [ "$released" != true ]; then
+          echo "released=false" >> "$GITHUB_OUTPUT"
+          echo "Nothing to release." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        tags="$(jq -r '.tags | join(" ")' <<<"$out")"
+        # Atomic: all tags or none. Only tags; the branch never moves.
+        # shellcheck disable=SC2086
+        git push --atomic origin $(for t in $tags; do printf 'refs/tags/%s ' "$t"; done)
+        {
+          echo "released=true"
+          echo "ref=$(jq -r .ref <<<"$out")"
+          echo "tags=$tags"
+          echo "projects=$(jq -c .releases <<<"$out")"
+        } >> "$GITHUB_OUTPUT"
+        echo "Pushed: $tags" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - if: steps.cut.outputs.released == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: release-notes
+        path: ${{ runner.temp }}/release-notes
+        if-no-files-found: error
