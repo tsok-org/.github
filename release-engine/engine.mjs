@@ -25,6 +25,7 @@
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /* ── semver ──────────────────────────────────────────────────────────── */
@@ -443,7 +444,7 @@ function main(argv) {
     return;
   }
   const date = new Date().toISOString().slice(0, 10);
-  const notesDir = arg(argv, "--notes-dir", path.join(root, ".release-notes"));
+  const notesDir = arg(argv, "--notes-dir", path.join(os.tmpdir(), "release-notes"));
   fs.mkdirSync(notesDir, { recursive: true });
   const changed = [];
   const crates = [];
