@@ -2,9 +2,9 @@
 
 Shared GitHub Actions for tsok-org repositories.
 
-## v6 (in progress): Bazel-first actions and the release engine
+## v6: Bazel-first actions and the release engine
 
-v6 adds a new set of composite actions next to the v5 Nx workflows. The v5 files do not
+v6 (first release `v6.0.0`) adds a new set of composite actions next to the v5 Nx workflows. The v5 files do not
 change, so their current callers keep working. They are removed after every caller has moved.
 
 **Rules for callers**
