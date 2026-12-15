@@ -1,0 +1,15 @@
+# Install the pinned release tools (cosign, syft) on a Linux runner.
+# Used by sign-attest, publish-oci and publish-chart; callers rarely need it
+# directly. Versions and per-asset sha256 come from the upstream checksum
+# files and were checked against the GitHub release digests.
+
+name: Setup release tools
+description: Install pinned, checksummed cosign and syft.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/install.sh"

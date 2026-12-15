@@ -1,0 +1,91 @@
+# Sign and attest the release files in one directory:
+#
+#   1. SHA256SUMS over every regular file in the directory
+#   2. an SPDX JSON SBOM of the directory (syft)
+#   3. a cosign keyless bundle per file: <file>.sigstore.json
+#   4. GitHub build-provenance and SBOM attestations (`gh attestation verify`)
+#
+# Needs job permissions: contents: read, id-token: write, attestations: write.
+# GitHub-hosted Linux runners. Images and charts are signed by publish-oci and
+# publish-chart instead.
+#
+# Verify one file offline:
+#   cosign verify-blob --bundle <file>.sigstore.json \
+#     --certificate-identity-regexp '^https://github.com/<org>/<repo>/\.github/workflows/release\.yml@' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com <file>
+
+name: Sign and attest
+description: SHA256SUMS, SBOM, cosign keyless bundles and GitHub attestations for release files.
+
+inputs:
+  path:
+    description: Directory with the release files (top level only).
+    required: true
+  sbom-name:
+    description: File name of the SBOM written into the directory.
+    required: false
+    default: sbom.spdx.json
+
+outputs:
+  checksums:
+    description: Path of the SHA256SUMS file.
+    value: ${{ steps.sign.outputs.checksums }}
+
+runs:
+  using: composite
+  steps:
+    - name: Checksums, SBOM and cosign bundles
+      id: sign
+      shell: bash
+      env:
+        DIR: ${{ inputs.path }}
+        SBOM: ${{ inputs.sbom-name }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        source "$ACTION_PATH/../setup-release-tools/install.sh"
+        [ -d "$DIR" ] || { echo "::error::no directory $DIR"; exit 1; }
+        cd "$DIR"
+        # Files to sign: regular files, not earlier outputs of this action.
+        mapfile -t files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name '*.sigstore.json' \
+          ! -name "$SBOM" -printf '%f\n' | LC_ALL=C sort)
+        [ "${#files[@]}" -gt 0 ] || { echo "::error::no files to sign in $DIR"; exit 1; }
+
+        syft scan "dir:." --quiet -o "spdx-json=$SBOM"
+        files+=("$SBOM")
+
+        sha256sum "${files[@]}" > SHA256SUMS
+
+        cosign initialize >/dev/null 2>&1 || echo "::warning::cosign initialize failed; signing fetches the trust root itself"
+        for f in "${files[@]}" SHA256SUMS; do
+          ok=0
+          for attempt in 1 2 3; do
+            if cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null 2>"$RUNNER_TEMP/cosign.err"; then
+              ok=1; break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::cosign could not sign $f"; tail -5 "$RUNNER_TEMP/cosign.err"; exit 1
+          fi
+          echo "signed $f"
+        done
+        echo "checksums=$DIR/SHA256SUMS" >> "$GITHUB_OUTPUT"
+        {
+          echo "### Signed release files"
+          echo ""
+          echo '```'
+          cat SHA256SUMS
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Build provenance attestation
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-checksums: ${{ steps.sign.outputs.checksums }}
+
+    - name: SBOM attestation
+      uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+      with:
+        subject-checksums: ${{ steps.sign.outputs.checksums }}
+        sbom-path: ${{ inputs.path }}/${{ inputs.sbom-name }}

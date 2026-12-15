@@ -1,0 +1,69 @@
+# Plan a release with the tsok release engine (practice section 8): which
+# projects release, and at which versions. Writes nothing. Needs the full
+# history and tags: checkout with `fetch-depth: 0`.
+
+name: Release plan
+description: Compute the next versions from conventional commits and tags (no writes).
+
+inputs:
+  channel:
+    description: stable, rc or canary.
+    required: false
+    default: stable
+  only:
+    description: Comma-separated project ids to limit the plan to. Empty = all.
+    required: false
+    default: ""
+  force:
+    description: Comma-separated project ids to release (as a patch) even without commits.
+    required: false
+    default: ""
+
+outputs:
+  released:
+    description: '"true" when at least one project releases.'
+    value: ${{ steps.plan.outputs.released }}
+  projects:
+    description: JSON array of {id, path, from, version, tag, level, reasons, commits}.
+    value: ${{ steps.plan.outputs.projects }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24.24.0
+        package-manager-cache: false
+
+    - id: plan
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        ONLY: ${{ inputs.only }}
+        FORCE: ${{ inputs.force }}
+        ENGINE: ${{ github.action_path }}/../../release-engine/engine.mjs
+      run: |
+        set -euo pipefail
+        [ "$(git rev-parse --is-shallow-repository)" = false ] \
+          || { echo "::error::shallow clone; check out with fetch-depth: 0"; exit 1; }
+        args=(plan --channel "$CHANNEL")
+        [ -n "$ONLY" ] && args+=(--only "$ONLY")
+        [ -n "$FORCE" ] && args+=(--force "$FORCE")
+        out="$(node "$ENGINE" "${args[@]}")"
+        released="$(jq -r .released <<<"$out")"
+        projects="$(jq -c .releases <<<"$out")"
+        {
+          echo "released=$released"
+          echo "projects=$projects"
+        } >> "$GITHUB_OUTPUT"
+        {
+          echo "### Release plan ($CHANNEL)"
+          echo ""
+          if [ "$released" = true ]; then
+            echo "| Project | From | To | Level | Why | Commits |"
+            echo "|---|---|---|---|---|---|"
+            jq -r '.releases[] | "| \(.id) | \(.from // "-") | \(.version) | \(.level) | \(.reasons | join(", ")) | \(.commits | length) |"' <<<"$out"
+          else
+            echo "Nothing to release: no releasing commits since the last tags."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"

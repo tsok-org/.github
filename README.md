@@ -1,5 +1,43 @@
 # tsok-org/.github
 
+Shared GitHub Actions for tsok-org repositories.
+
+## v6: Bazel-first actions and the release engine
+
+v6 (first release `v6.0.0`) adds a new set of composite actions next to the v5 Nx workflows. The v5 files do not
+change, so their current callers keep working. They are removed after every caller has moved.
+
+**Rules for callers**
+
+- Pin every reference to a full commit SHA, with the tag as a comment:
+  `uses: tsok-org/.github/actions/setup-bazel@<40-char sha> # v6.0.0`.
+  v6 tags are immutable; no moving major tag (`v6`) exists.
+- Publish steps run in the caller's own `release.yml` (npm and PyPI bind trusted publishing to
+  the caller's workflow file).
+
+| Action | Does |
+|---|---|
+| `actions/setup-bazel` | pinned bazelisk; disk cache, remote cache or remote execution; preflight |
+| `actions/gate` | one required check from the results of many jobs |
+| `actions/pr-title` | conventional-commit PR title check |
+| `actions/app-token` | GitHub App token for one job, with explicit permissions |
+| `actions/release-plan` | next versions from conventional commits and tags (no writes) |
+| `actions/release-cut` | one release commit, tags per project, atomic tag push; `dry-run: true` writes the versions into the working tree only; `afterVersion` in `projects.json` regenerates files (for example the Bazel crate lock) inside the release commit |
+| `actions/sign-attest` | SHA256SUMS, SBOM, cosign keyless bundles, GitHub attestations |
+| `actions/github-release` | create or complete a GitHub Release, idempotent uploads |
+| `actions/publish-npm` | npm publish with OIDC trusted publishing and provenance |
+| `actions/publish-crates` | crates.io publish with trusted publishing, in dependency order |
+| `actions/setup-release-tools` | pinned cosign and syft |
+
+The release engine is `release-engine/engine.mjs` (Node, no dependencies):
+`node release-engine/engine.mjs selftest`.
+
+Each action documents its inputs, outputs and the job permissions it needs in its `action.yml`.
+
+---
+
+## v5 (Nx; unchanged, to be removed)
+
 Organization-wide reusable GitHub Actions workflows and composite actions for tsok-org repositories.
 
 ## 📋 Table of Contents

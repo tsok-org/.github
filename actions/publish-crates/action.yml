@@ -1,0 +1,76 @@
+# Publish Rust crates to crates.io with trusted publishing (OIDC). No token
+# is stored anywhere: rust-lang/crates-io-auth-action exchanges the job's
+# OIDC token for a short-lived crates.io token.
+#
+# Call it in a job of the repo's own release.yml, `environment: release`,
+# `permissions: { contents: read, id-token: write }`, with the tagged commit
+# checked out (the release cut wrote the versions into it).
+#
+# Crates publish in workspace dependency order. Idempotent: a crate@version
+# that crates.io already has is skipped.
+
+name: Publish crates
+description: cargo publish with crates.io trusted publishing (no token), in dependency order.
+
+inputs:
+  crates:
+    description: >-
+      Space-separated package names in publish order. Empty = every workspace
+      member with `publish` not set to false, in dependency order.
+    required: false
+    default: ""
+  dry-run:
+    description: '"true" runs cargo publish --dry-run only.'
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: auth
+      if: inputs.dry-run != 'true'
+      uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+    - name: Publish
+      shell: bash
+      env:
+        CRATES: ${{ inputs.crates }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      run: |
+        set -euo pipefail
+        command -v cargo >/dev/null || { echo "::error::cargo is not on PATH (rustup is on GitHub-hosted runners)"; exit 1; }
+        meta="$(cargo metadata --format-version 1 --no-deps --locked)"
+        if [ -z "$CRATES" ]; then
+          # Publishable members in dependency order (a simple topological sort
+          # over workspace-internal dependencies).
+          CRATES="$(jq -r '
+            [.packages[] | select(.publish != [])] as $p
+            | ($p | map(.name)) as $names
+            | def deps($n): [$p[] | select(.name == $n) | .dependencies[]
+                | select((.kind == null or .kind == "build") and (.name as $d | $names | index($d) != null))
+                | .name];
+              def visit($n): if index($n) != null then . else (reduce deps($n)[] as $d (.; visit($d))) + [$n] end;
+              reduce $names[] as $n ([]; visit($n))
+            | join(" ")
+          ' <<<"$meta")"
+        fi
+        echo "publish order: $CRATES"
+        published=0; skipped=0
+        for c in $CRATES; do
+          v="$(jq -r --arg c "$c" '.packages[] | select(.name == $c) | .version' <<<"$meta")"
+          [ -n "$v" ] || { echo "::error::no workspace package $c"; exit 1; }
+          code="$(curl -s -o /dev/null -w '%{http_code}' -A 'tsok-org/.github publish-crates' \
+            "https://crates.io/api/v1/crates/${c}/${v}")"
+          if [ "$code" = 200 ]; then
+            echo "skip ${c}@${v}: already on crates.io"; skipped=$((skipped + 1)); continue
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            # A dry run packs the version change of release-cut dry-run, which is
+            # not committed.
+            cargo publish --locked --dry-run --allow-dirty -p "$c"; continue
+          fi
+          cargo publish --locked -p "$c"
+          echo "published ${c}@${v}"; published=$((published + 1))
+        done
+        echo "crates.io: ${published} published, ${skipped} already present" | tee -a "$GITHUB_STEP_SUMMARY"

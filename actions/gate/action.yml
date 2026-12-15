@@ -1,0 +1,79 @@
+# One required check from many jobs. Use it in a job named `gate` that
+# `needs` every other job and has `if: always()`:
+#
+#   gate:
+#     if: always()
+#     needs: [lint, build-test, policy]
+#     runs-on: ubuntu-24.04
+#     steps:
+#       - uses: tsok-org/.github/actions/gate@<sha> # v6.x.y
+#         with:
+#           results: ${{ toJSON(needs) }}
+#
+# A composite action, not a reusable workflow: a job that calls a reusable
+# workflow reports its check as "<job> / <called job>", and branch protection
+# matches required checks by name. A step keeps the job name, so "CI / gate"
+# stays the check name.
+#
+# `skipped` is a failure unless the job is listed in allow-skip: a job that
+# never started also reports `skipped`.
+#
+# Ported from mcpg `.github/actions/gate` (tsok engineering practice 7.3).
+
+name: Gate
+description: Fail unless every needed job succeeded (or is allowed to skip).
+
+inputs:
+  results:
+    description: "`toJSON(needs)` from the calling job."
+    required: true
+  allow-skip:
+    description: JSON array of job ids for which `skipped` is a valid result.
+    required: false
+    default: "[]"
+  name:
+    description: Label for the summary.
+    required: false
+    default: gate
+
+runs:
+  using: composite
+  steps:
+    - name: Evaluate
+      shell: bash
+      env:
+        RESULTS: ${{ inputs.results }}
+        ALLOW_SKIP: ${{ inputs.allow-skip }}
+        GATE_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        echo "## ${GATE_NAME}" >> "$GITHUB_STEP_SUMMARY"
+        count=$(jq 'length' <<<"$RESULTS")
+        if [ "$count" -eq 0 ]; then
+          echo "::error::the gate got no job results; it needs a non-empty 'needs' list"
+          exit 1
+        fi
+        fail=0
+        while IFS=$'\t' read -r job result; do
+          [ -n "$job" ] || continue
+          allowed=$(jq -r --arg j "$job" 'index($j) != null' <<<"$ALLOW_SKIP")
+          case "$result" in
+            success)
+              echo "PASS ${job}: success" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            skipped)
+              if [ "$allowed" = "true" ]; then
+                echo "SKIP ${job}: skipped (allowed)" | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "FAIL ${job}: skipped, but this job must run" | tee -a "$GITHUB_STEP_SUMMARY"
+                fail=1
+              fi ;;
+            *)
+              echo "FAIL ${job}: ${result}" | tee -a "$GITHUB_STEP_SUMMARY"
+              fail=1 ;;
+          esac
+        done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.result)"' <<<"$RESULTS")
+        if [ "$fail" -ne 0 ]; then
+          echo "::error::${GATE_NAME} failed; see the job results above"
+          exit 1
+        fi
+        echo "${GATE_NAME} passed (${count} jobs)" | tee -a "$GITHUB_STEP_SUMMARY"

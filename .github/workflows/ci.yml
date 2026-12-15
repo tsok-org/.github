@@ -1,0 +1,92 @@
+# CI for the shared library (v6 actions and the release engine).
+# The v5 Nx workflows and actions are not checked here: they stay unchanged
+# for their current callers and are removed after wave 3.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, v6]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  V6_ACTIONS: >-
+    setup-bazel gate pr-title app-token setup-release-tools sign-attest
+    github-release publish-npm publish-crates release-plan release-cut
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint and zizmor (pinned, checksummed)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/bin"; mkdir -p "$d"
+          curl -fsSL -o "$RUNNER_TEMP/al.tgz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/al.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/al.tgz" -C "$d" actionlint
+          curl -fsSL -o "$RUNNER_TEMP/zz.tgz" https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  $RUNNER_TEMP/zz.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zz.tgz" -C "$d" zizmor
+          echo "$d" >> "$GITHUB_PATH"
+      - name: actionlint (this workflow)
+        run: actionlint .github/workflows/ci.yml
+      - name: zizmor (v6 actions and this workflow)
+        run: |
+          set -euo pipefail
+          files=(.github/workflows/ci.yml)
+          for a in $V6_ACTIONS; do files+=("actions/$a/action.yml"); done
+          zizmor --offline --min-severity=low "${files[@]}"
+      - name: Every uses is pinned to a SHA (v6 actions)
+        run: |
+          set -euo pipefail
+          bad=0
+          for a in $V6_ACTIONS; do
+            if grep -nE '^\s*-?\s*uses:\s' "actions/$a/action.yml" | grep -vE '@[0-9a-f]{40} # v[0-9]'; then bad=1; fi
+          done
+          exit "$bad"
+      - name: shellcheck
+        run: shellcheck actions/setup-release-tools/install.sh
+
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - run: node release-engine/engine.mjs selftest
+
+  gate:
+    if: always()
+    needs: [lint, engine]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The gate of this repo uses its own working copy (the change under test).
+      # actionlint 1.7.12 rejects the newer "$/" self-repository syntax; keep "./".
+      - uses: ./actions/gate # zizmor: ignore[self-repository]
+        with:
+          results: ${{ toJSON(needs) }}

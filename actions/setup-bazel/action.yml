@@ -1,0 +1,300 @@
+# Everything a job needs to run Bazel: the pinned launcher, authenticated
+# external downloads, and one of three backends:
+#
+#   local      no remote backend; an optional job-local disk cache kept across
+#              runs with actions/cache (public repos, GitHub-hosted runners)
+#   cache      remote cache only (Buildbarn)
+#   execution  remote execution + cache (Buildbarn; private repos on lab runners)
+#
+# The mode DEGRADES to local when no client certificate is available (for
+# example on Dependabot or fork PRs, which get no secrets), and says so. The
+# `mode` output reports what the job actually got.
+#
+# Ported from mcpg `.github/actions/bazel-setup` (tsok engineering practice 7.3).
+
+name: Setup Bazel
+description: Install bazelisk and configure the Bazel cache or remote execution backend.
+
+inputs:
+  github-token:
+    description: >-
+      Token for Bazel's GitHub archive downloads (via ~/.netrc). Anonymous
+      downloads are rate-limited per address and fail as 5xx under load.
+      Pass `github.token`. Empty = anonymous.
+    required: false
+    default: ""
+  cache-key:
+    description: >-
+      Enables a job-local disk cache in local mode and keeps it across runs
+      with actions/cache under this key prefix (one per job kind, for example
+      "test" or "release-linux-amd64"). Empty = no disk cache.
+    required: false
+    default: ""
+  remote-executor:
+    description: grpcs:// endpoint for remote execution. Empty = no remote execution.
+    required: false
+    default: ""
+  remote-cache:
+    description: grpcs:// endpoint for the remote cache only.
+    required: false
+    default: ""
+  remote-instance-name:
+    description: Remote instance name.
+    required: false
+    default: ""
+  client-cert:
+    description: PEM client certificate for mTLS to the remote backend.
+    required: false
+    default: ""
+  client-key:
+    description: PEM client key for mTLS (any PEM form; converted to PKCS#8 for Bazel).
+    required: false
+    default: ""
+  exec-platform:
+    description: Execution platform label, used only in execution mode.
+    required: false
+    default: "//platforms:rbe_linux_amd64"
+  internal-ip:
+    description: >-
+      Address to resolve the endpoint host name to, for runners inside the
+      network that cannot reach the public address (no NAT hairpin). The
+      certificate names the host, so only the resolution changes.
+    required: false
+    default: ""
+  jobs:
+    description: Concurrent actions in execution mode (sized to the remote fleet).
+    required: false
+    default: "50"
+  preflight:
+    description: Probe the remote backend before the build (skipped in local mode).
+    required: false
+    default: "true"
+  safe-directory:
+    description: Mark the workspace safe for git.
+    required: false
+    default: "true"
+
+outputs:
+  mode:
+    description: '"execution", "cache" or "local": what the job actually got.'
+    value: ${{ steps.configure.outputs.mode }}
+  endpoint:
+    description: host:port of the backend in use; empty in local mode.
+    value: ${{ steps.configure.outputs.endpoint }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install bazelisk
+      shell: bash
+      # The only GITHUB_PATH write is a fixed directory under RUNNER_TOOL_CACHE,
+      # not data from the event or the repo.
+      env:
+        # Pinned and checksummed per asset (checked against the GitHub release
+        # digests). bazelisk then reads .bazelversion, so the repo pins Bazel.
+        BAZELISK_VERSION: v1.31.0
+        SHA_LINUX_AMD64: 37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+        SHA_LINUX_ARM64: 202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf
+        SHA_DARWIN_ARM64: c3e737c6728970d967a9b0a06d1314fe1b829224f13ffc2360b9b97dae8db0d8
+        SHA_DARWIN_AMD64: 27d346ae674aed387a9b6b8f3b6ebd2aca43af9cf0f751b9544def0c95aeda67
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        [ -f .bazelversion ] || { echo "::error::no .bazelversion in the workspace root"; exit 1; }
+        # A preinstalled bazel is acceptable only if it honours .bazelversion.
+        if command -v bazel >/dev/null 2>&1; then
+          want="$(tr -d '[:space:]' < .bazelversion)"
+          got="$(bazel --version 2>&1 | tail -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+          if command -v bazelisk >/dev/null 2>&1 || [ "$got" = "$want" ]; then
+            echo "bazel already present and honours .bazelversion ($want)"
+            exit 0
+          fi
+          echo "::error::'bazel' on PATH reports '${got:-unknown}', .bazelversion pins ${want}, and it is not bazelisk."
+          exit 1
+        fi
+        # The asset matches the RUNNER, not the build's target platform.
+        case "$(uname -s)/$(uname -m)" in
+          Linux/x86_64)               asset=linux-amd64;  sum="$SHA_LINUX_AMD64" ;;
+          Linux/aarch64|Linux/arm64)  asset=linux-arm64;  sum="$SHA_LINUX_ARM64" ;;
+          Darwin/arm64)               asset=darwin-arm64; sum="$SHA_DARWIN_ARM64" ;;
+          Darwin/x86_64)              asset=darwin-amd64; sum="$SHA_DARWIN_AMD64" ;;
+          *) echo "::error::no bazelisk asset for $(uname -s)/$(uname -m)"; exit 1 ;;
+        esac
+        tmp="$(mktemp)"
+        curl -fsSL --retry 3 -o "$tmp" \
+          "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-${asset}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${sum}  ${tmp}" | sha256sum -c -
+        else
+          echo "${sum}  ${tmp}" | shasum -a 256 -c -
+        fi
+        # No sudo: RUNNER_TOOL_CACHE is writable by the runner user everywhere.
+        dest="${RUNNER_TOOL_CACHE:-$HOME/.local}/bazelisk/bin"
+        mkdir -p "$dest"
+        install -m 755 "$tmp" "$dest/bazelisk"
+        rm -f "$tmp"
+        ln -sf "$dest/bazelisk" "$dest/bazel"
+        echo "$dest" >> "$GITHUB_PATH"
+        echo "installed bazelisk ${BAZELISK_VERSION} (${asset})"
+
+    - name: Authenticate GitHub downloads
+      if: inputs.github-token != ''
+      shell: bash
+      env:
+        GH_DOWNLOAD_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        # Bazel's downloader reads ~/.netrc. github.com redirects release URLs
+        # to the CDN hosts, so all of them are needed. Lines for these hosts
+        # are rewritten each run (the token is per job); other lines are kept.
+        netrc="$HOME/.netrc"
+        hosts="github.com release-assets.githubusercontent.com objects.githubusercontent.com codeload.github.com"
+        umask 077
+        tmp="$(mktemp "$HOME/.netrc.XXXXXX")"
+        if [ -f "$netrc" ]; then
+          awk -v hosts="$hosts" '
+            BEGIN { n = split(hosts, h, " "); for (i = 1; i <= n; i++) ours[h[i]] = 1 }
+            !($1 == "machine" && ($2 in ours))
+          ' "$netrc" > "$tmp"
+        fi
+        for host in $hosts; do
+          printf 'machine %s login x password %s\n' "$host" "$GH_DOWNLOAD_TOKEN" >> "$tmp"
+        done
+        chmod 600 "$tmp"
+        mv -f "$tmp" "$netrc"
+        echo "authenticated $(grep -c '^machine' "$netrc") download host(s)"
+
+    - name: Configure backend
+      id: configure
+      shell: bash
+      env:
+        REMOTE_EXECUTOR: ${{ inputs.remote-executor }}
+        REMOTE_CACHE: ${{ inputs.remote-cache }}
+        INSTANCE_NAME: ${{ inputs.remote-instance-name }}
+        CLIENT_CERT: ${{ inputs.client-cert }}
+        CLIENT_KEY: ${{ inputs.client-key }}
+        CACHE_KEY: ${{ inputs.cache-key }}
+        EXEC_PLATFORM: ${{ inputs.exec-platform }}
+        JOBS: ${{ inputs.jobs }}
+        INTERNAL_IP: ${{ inputs.internal-ip }}
+      run: |
+        set -euo pipefail
+        # Endpoints go to .bazelrc.user (try-imported by the repo .bazelrc),
+        # never to the committed .bazelrc.
+        rc=.bazelrc.user
+        : > "$rc"
+        mode=local
+        endpoint=""
+        cert_path=""
+        key_path=""
+
+        if [ -n "${CLIENT_CERT}" ] && [ -n "${CLIENT_KEY}" ]; then
+          cert_path="$RUNNER_TEMP/bazel-client.crt"
+          key_path="$RUNNER_TEMP/bazel-client.key"
+          install -m 600 /dev/null "$cert_path"
+          install -m 600 /dev/null "$key_path"
+          printf '%s' "${CLIENT_CERT}" > "$cert_path"
+          # Bazel reads PKCS#8 only; a PKCS#1 key silently disables the remote
+          # backend with a WARNING while the build goes green.
+          if ! printf '%s' "${CLIENT_KEY}" | openssl pkcs8 -topk8 -nocrypt -out "$key_path" 2>/dev/null; then
+            echo "::error::client key could not be read; expected a PEM private key"
+            exit 1
+          fi
+          grep -q 'BEGIN PRIVATE KEY' "$key_path" || { echo "::error::client key is not PKCS#8 after conversion"; exit 1; }
+          {
+            echo "build --tls_client_certificate=$cert_path"
+            echo "build --tls_client_key=$key_path"
+          } >> "$rc"
+        elif [ -n "${REMOTE_EXECUTOR}${REMOTE_CACHE}" ]; then
+          # No credential (Dependabot, fork PR): build locally and say so.
+          echo "::notice::no remote-backend client certificate available; building locally."
+          REMOTE_EXECUTOR=""
+          REMOTE_CACHE=""
+        fi
+
+        if [ -n "${INSTANCE_NAME}" ] && [ -n "${REMOTE_EXECUTOR}${REMOTE_CACHE}" ]; then
+          echo "build --remote_instance_name=${INSTANCE_NAME}" >> "$rc"
+        fi
+
+        if [ -n "${REMOTE_EXECUTOR}" ]; then
+          {
+            echo "build --remote_executor=${REMOTE_EXECUTOR}"
+            echo "build --jobs=${JOBS}"
+          } >> "$rc"
+          if [ -n "${EXEC_PLATFORM}" ]; then
+            echo "build --extra_execution_platforms=${EXEC_PLATFORM}" >> "$rc"
+            echo "build --host_platform=${EXEC_PLATFORM}" >> "$rc"
+          fi
+          endpoint="${REMOTE_EXECUTOR}"
+          mode=execution
+        elif [ -n "${REMOTE_CACHE}" ]; then
+          echo "build --remote_cache=${REMOTE_CACHE}" >> "$rc"
+          endpoint="${REMOTE_CACHE}"
+          mode=cache
+        fi
+
+        disk_cache=""
+        if [ "$mode" = "local" ] && [ -n "${CACHE_KEY}" ]; then
+          disk_cache="$RUNNER_TEMP/bazel-disk"
+          echo "build --disk_cache=${disk_cache}" >> "$rc"
+        fi
+
+        # Shared repository cache on lab runners, when mounted and writable.
+        repo_cache=/bazel-repo-cache
+        if [ -d "$repo_cache" ] && [ -w "$repo_cache" ]; then
+          echo "common --repository_cache=$repo_cache" >> "$rc"
+        fi
+
+        # Split-horizon resolution for runners inside the network.
+        if [ -n "${INTERNAL_IP}" ] && [ -n "${endpoint}" ]; then
+          host="${endpoint#grpcs://}"; host="${host#grpc://}"; host="${host%%:*}"
+          resolved="$(getent hosts "$host" 2>/dev/null | awk '{print $1}' | head -1 || true)"
+          if [ "$resolved" != "${INTERNAL_IP}" ] && ! grep -q "[[:space:]]${host}\$" /etc/hosts 2>/dev/null; then
+            if ! echo "${INTERNAL_IP} ${host}" | sudo -n tee -a /etc/hosts >/dev/null 2>&1; then
+              echo "::warning::cannot pin ${host} to the internal address on this runner (no passwordless sudo); using normal resolution"
+            fi
+          fi
+        fi
+
+        endpoint="${endpoint#grpcs://}"
+        endpoint="${endpoint#grpc://}"
+        endpoint="${endpoint%/}"
+        {
+          echo "mode=$mode"
+          echo "endpoint=$endpoint"
+          echo "disk_cache=$disk_cache"
+          echo "cert_path=$cert_path"
+          echo "key_path=$key_path"
+        } >> "$GITHUB_OUTPUT"
+        echo "Bazel backend mode: $mode${endpoint:+ -> $endpoint}"
+        echo "wrote $(grep -c . "$rc" || true) line(s) to $rc"
+
+    - name: Restore the disk cache
+      if: steps.configure.outputs.disk_cache != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.configure.outputs.disk_cache }}
+        key: bazel-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}-${{ github.sha }}
+        restore-keys: |
+          bazel-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}-
+          bazel-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Configure git safe.directory
+      if: inputs.safe-directory == 'true'
+      shell: bash
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+    - name: Preflight the remote backend
+      if: inputs.preflight == 'true' && steps.configure.outputs.mode != 'local'
+      shell: bash
+      env:
+        ENDPOINT: ${{ steps.configure.outputs.endpoint }}
+        INSTANCE: ${{ inputs.remote-instance-name }}
+        CERT: ${{ steps.configure.outputs.cert_path }}
+        KEY: ${{ steps.configure.outputs.key_path }}
+        MODE: ${{ steps.configure.outputs.mode }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        args=(--endpoint "$ENDPOINT" --instance "$INSTANCE" --cert "$CERT" --key "$KEY")
+        [ "$MODE" = "execution" ] && args+=(--expect-execution)
+        python3 "$ACTION_PATH/rbe-preflight.py" "${args[@]}"

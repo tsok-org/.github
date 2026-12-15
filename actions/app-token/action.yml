@@ -1,0 +1,74 @@
+# A GitHub App installation token for one job: tag pushes by the release App,
+# mirror pushes, tap updates, cross-repo dispatch (tsok engineering practice
+# 7.5). The token expires after one hour; mint it in the job that uses it.
+#
+#   - id: app
+#     uses: tsok-org/.github/actions/app-token@<sha> # v6.x.y
+#     with:
+#       app-id: ${{ vars.RELEASE_APP_ID }}
+#       private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+#       repositories: source-code          # optional; default = this repo
+
+name: App token
+description: Mint a GitHub App installation token for this job.
+
+inputs:
+  app-id:
+    description: GitHub App id (an org variable).
+    required: true
+  private-key:
+    description: GitHub App private key (an org secret).
+    required: true
+  owner:
+    description: Installation owner. Default = this repository's owner.
+    required: false
+    default: ""
+  repositories:
+    description: Comma- or newline-separated repo names. Default = this repository only.
+    required: false
+    default: ""
+  permission-contents:
+    description: read or write. Default read; the release cut needs write.
+    required: false
+    default: read
+  permission-pull-requests:
+    description: Empty, read or write.
+    required: false
+    default: ""
+  permission-issues:
+    description: Empty, read or write.
+    required: false
+    default: ""
+  permission-workflows:
+    description: Empty or write (needed to push .github/workflows, for example in mirrors).
+    required: false
+    default: ""
+  permission-actions:
+    description: Empty, read or write (for cross-repo dispatch).
+    required: false
+    default: ""
+
+outputs:
+  token:
+    description: The installation token (masked).
+    value: ${{ steps.token.outputs.token }}
+  app-slug:
+    description: The App slug, for commit author names.
+    value: ${{ steps.token.outputs.app-slug }}
+
+runs:
+  using: composite
+  steps:
+    - id: token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ inputs.owner }}
+        repositories: ${{ inputs.repositories }}
+        # Never the App's blanket permissions: each caller states what it needs.
+        permission-contents: ${{ inputs.permission-contents }}
+        permission-pull-requests: ${{ inputs.permission-pull-requests }}
+        permission-issues: ${{ inputs.permission-issues }}
+        permission-workflows: ${{ inputs.permission-workflows }}
+        permission-actions: ${{ inputs.permission-actions }}

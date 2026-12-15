@@ -1,0 +1,55 @@
+# Check that a pull request title is a conventional commit. The title becomes
+# the squash-merge commit message, and the release engine reads it to decide
+# the version bump (tsok engineering practice 8.1).
+#
+#   - uses: tsok-org/.github/actions/pr-title@<sha> # v6.x.y
+#     with:
+#       title: ${{ github.event.pull_request.title }}
+
+name: PR title
+description: Fail unless the PR title is a conventional commit.
+
+inputs:
+  title:
+    description: The pull request title.
+    required: true
+  types:
+    description: Allowed types, space separated.
+    required: false
+    default: "feat fix perf refactor docs test build ci chore revert style"
+  require-scope:
+    description: '"true" to require a scope: type(scope): subject.'
+    required: false
+    default: "false"
+  max-length:
+    description: Maximum title length.
+    required: false
+    default: "100"
+
+runs:
+  using: composite
+  steps:
+    - name: Check the title
+      shell: bash
+      env:
+        TITLE: ${{ inputs.title }}
+        TYPES: ${{ inputs.types }}
+        REQUIRE_SCOPE: ${{ inputs.require-scope }}
+        MAX_LENGTH: ${{ inputs.max-length }}
+      run: |
+        set -euo pipefail
+        types_re="$(tr -s ' ' '|' <<<"$TYPES")"
+        if [ "$REQUIRE_SCOPE" = "true" ]; then scope='\([a-z0-9._/-]+\)'; else scope='(\([a-z0-9._/-]+\))?'; fi
+        re="^(${types_re})${scope}!?: [^ ].*[^.]$"
+        ok=1
+        if ! grep -qE "$re" <<<"$TITLE"; then
+          echo "::error::PR title is not a conventional commit: <type>[(scope)][!]: <subject>"
+          echo "::error::allowed types: ${TYPES}; no full stop at the end"
+          ok=0
+        fi
+        if [ "${#TITLE}" -gt "$MAX_LENGTH" ]; then
+          echo "::error::PR title has ${#TITLE} characters; the maximum is ${MAX_LENGTH}"
+          ok=0
+        fi
+        [ "$ok" = 1 ] && echo "PR title OK"
+        [ "$ok" = 1 ]
