@@ -71,6 +71,10 @@ runs:
         done
         # Platform packages (no optional deps) first, then the packages that point at them.
         sort -t$'\t' -k3,3 -k1,1 "$list" > "$list.sorted"
+        # A prerelease on "latest" would become the default install for everyone.
+        if [ "$DIST_TAG" = "latest" ] && cut -f2 "$list" | grep -q -- '-'; then
+          echo "::error::prerelease version with dist-tag latest; pass dist-tag (next or canary)"; exit 1
+        fi
 
         published=0; skipped=0
         while IFS=$'\t' read -r name version _ tarball; do
