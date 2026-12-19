@@ -23,7 +23,7 @@ change, so their current callers keep working. They are removed after every call
 | `actions/app-token` | GitHub App token for one job, with explicit permissions |
 | `actions/release-plan` | next versions from conventional commits and tags (no writes) |
 | `actions/release-cut` | one release commit, tags per project, atomic tag push; `dry-run: true` writes the versions into the working tree only; `afterVersion` in `projects.json` regenerates files (for example the Bazel crate lock) inside the release commit |
-| `actions/sign-attest` | SHA256SUMS, SBOM, cosign keyless bundles, GitHub attestations |
+| `actions/sign-attest` | SHA256SUMS, SBOM (archives unpacked; an SBOM without packages is an error), cosign keyless bundles, GitHub attestations |
 | `actions/github-release` | create or complete a GitHub Release, idempotent uploads |
 | `actions/publish-npm` | npm publish with OIDC trusted publishing and provenance |
 | `actions/publish-crates` | crates.io publish with trusted publishing, in dependency order |

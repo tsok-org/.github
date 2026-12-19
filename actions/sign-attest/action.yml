@@ -1,7 +1,8 @@
 # Sign and attest the release files in one directory:
 #
 #   1. SHA256SUMS over every regular file in the directory
-#   2. an SPDX JSON SBOM of the directory (syft)
+#   2. an SPDX JSON SBOM of what is in the files, archives unpacked (syft); no
+#      packages at all is an error (sbom.sh)
 #   3. a cosign keyless bundle per file: <file>.sigstore.json
 #   4. GitHub build-provenance and SBOM attestations (`gh attestation verify`)
 #
@@ -25,6 +26,10 @@ inputs:
     description: File name of the SBOM written into the directory.
     required: false
     default: sbom.spdx.json
+  allow-empty-sbom:
+    description: Only warn when the SBOM lists no packages. For files that have no dependencies.
+    required: false
+    default: "false"
 
 outputs:
   checksums:
@@ -40,6 +45,7 @@ runs:
       env:
         DIR: ${{ inputs.path }}
         SBOM: ${{ inputs.sbom-name }}
+        ALLOW_EMPTY: ${{ inputs.allow-empty-sbom }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -51,7 +57,7 @@ runs:
           ! -name "$SBOM" -printf '%f\n' | LC_ALL=C sort)
         [ "${#files[@]}" -gt 0 ] || { echo "::error::no files to sign in $DIR"; exit 1; }
 
-        syft scan "dir:." --quiet -o "spdx-json=$SBOM"
+        "$ACTION_PATH/sbom.sh" . "$SBOM" "$ALLOW_EMPTY" "${files[@]}"
         files+=("$SBOM")
 
         sha256sum "${files[@]}" > SHA256SUMS

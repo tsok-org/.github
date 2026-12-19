@@ -58,7 +58,7 @@ jobs:
           done
           exit "$bad"
       - name: shellcheck
-        run: shellcheck actions/setup-release-tools/install.sh
+        run: shellcheck actions/setup-release-tools/install.sh actions/sign-attest/sbom.sh
 
   engine:
     runs-on: ubuntu-24.04
@@ -75,9 +75,36 @@ jobs:
           package-manager-cache: false
       - run: node release-engine/engine.mjs selftest
 
+  # sign-attest needs an OIDC token and signs for real; its SBOM part is a
+  # script that runs here without one.
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash actions/setup-release-tools/install.sh
+      - name: Finds packages in an archive, and fails when there are none
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/full"; e="$RUNNER_TEMP/empty"; mkdir -p "$d" "$e" "$RUNNER_TEMP/src"
+          cp "$(command -v syft)" "$RUNNER_TEMP/src/tool"   # a Go binary: it carries its modules
+          tar -cJf "$d/tool.tar.xz" -C "$RUNNER_TEMP/src" tool
+          actions/sign-attest/sbom.sh "$d" sbom.spdx.json false tool.tar.xz
+          jq -e '.packages | length > 50' "$d/sbom.spdx.json"
+          echo hello > "$RUNNER_TEMP/src/note"
+          tar -czf "$e/note.tar.gz" -C "$RUNNER_TEMP/src" note
+          if actions/sign-attest/sbom.sh "$e" sbom.spdx.json false note.tar.gz; then
+            echo "::error::an empty SBOM passed"; exit 1
+          fi
+          actions/sign-attest/sbom.sh "$e" sbom.spdx.json true note.tar.gz
+
   gate:
     if: always()
-    needs: [lint, engine]
+    needs: [lint, engine, sbom]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
